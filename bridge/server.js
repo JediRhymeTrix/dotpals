@@ -124,6 +124,7 @@ import { claudeContextSize, readUsage } from './usage.js';
 import { checkpoint, createGround, restoreFiles, rewindPlan, runGit, snapshot, testDiff, treeChanges } from './ground.js';
 import { createChat } from './chat.js';
 import { createRemoteServer } from './remote-server.js';
+import { activityView, cleanLocalDetail } from './local-agent-detail.js';
 import { agentEnv, askPlanner, claudeTaskArgs, createTaskList, doneItem, evaluate, fixRequest, knownProjects, makePlan, newSessionId, openPr, prPlan, receiptMarkdown, run, saveTask, taskMarkdown, taskPrompt, verdictWords } from './tasks.js';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -170,7 +171,9 @@ function createHistory(activity, getConfig, meta = { get: () => ({}), set: () =>
             const ids = new Set(entries.map((e) => e.session));
             const sessions = Object.fromEntries(Object.entries(meta.get()).filter(([id]) => ids.has(id)));
             const loop = loops.filter((e) => Date.now() - e.at < keep());
-            await writeFile(`${file()}.tmp`, JSON.stringify({ version: 1, entries, sessions, loop }));
+            // Detailed hook excerpts are desktop-only and live in memory; an older
+            // installed build must never replay them as shared activity after rollback.
+            await writeFile(`${file()}.tmp`, JSON.stringify({ version: 1, entries: entries.map((entry) => activityView(entry)), sessions, loop }));
             await rename(`${file()}.tmp`, file());
           } catch {}
         });
@@ -256,8 +259,8 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
   const CHAT_OFF = 'Chat is off. Turn it on in Dashboard → Settings → Chat with your agents.';
 
   const listeners = new Set(); // in-process followers of every event: the remote client's stream and pushes (bridge/remote-server.js)
-  function send(event, data) {
-    const line = `${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(data)}\n\n`;
+  function send(event, data, desktopData = data) {
+    const line = `${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(desktopData)}\n\n`;
     for (const res of clients) res.write(line);
     for (const listen of listeners) listen(event, data);
   }
@@ -359,7 +362,8 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
     let any = false;
     for (const entry of new Set(entries)) {
       if (!entry) continue;
-      send('activity', entry);
+      const shared = activityView(entry);
+      send('activity', shared, shared === entry ? undefined : activityView(entry, true));
       heard(entry.session, entry.at);
       if (entry.kind === 'agent') helperFromEntry(entry);
       if (entry.harness) lastSeen[entry.harness] = Math.max(lastSeen[entry.harness] ?? 0, entry.at ?? 0);
@@ -1310,13 +1314,14 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
 
   // -- Generic: any harness ------------------------------------------------------
   //   { session, harness?, label?, state?, text?, activity?: {...} | [...] }
-  function genericEvent(event) {
+  function genericEvent(event, desktopDetails = false) {
     const session = String(event.session_id ?? event.session ?? 'default');
     const harness = event.harness ? clip(event.harness, 30) : undefined;
     const label = event.label ?? folderName(event.cwd);
     noteSession(session, typeof event.cwd === 'string' ? event.cwd : undefined);
     const items = Array.isArray(event.activity) ? event.activity : event.activity ? [event.activity] : [];
     let n = 0;
+    const redaction = desktopDetails && items.some((a) => a?.localDetail) ? { secrets: [checkerKey(), ...Object.values(brainKeys())].filter(Boolean) } : undefined;
     publish(items.map((a) => {
       if (!a || typeof a !== 'object') return null;
       const id = `${session}:${a.id ?? `g${Date.now()}-${n++}`}`;
@@ -1330,6 +1335,7 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
         : undefined;
       return activity.upsert({
         ...a,
+        localDetail: redaction ? cleanLocalDetail(a.localDetail, redaction) : undefined,
         body,
         files,
         check: undefined, // only the bridge's own checker says this
@@ -1617,7 +1623,7 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
       if (req.method !== 'GET' && (req.method !== 'POST' || req.headers['x-dotpals'] !== '1')) return json(res, 403, { error: 'forbidden' });
       return remoteServer.controlApi(req, res, path, { json, readBody });
     }
-    if (req.method === 'GET' && path === '/api/activity') return json(res, 200, { entries: remoteRequests.has(req) ? recentRemoteActivity() : activity.all() });
+    if (req.method === 'GET' && path === '/api/activity') return json(res, 200, { entries: (remoteRequests.has(req) ? recentRemoteActivity() : activity.all()).map((entry) => activityView(entry)) });
     if (req.method === 'GET' && path === '/api/loop') {
       const session = new URL(req.url, 'http://localhost').searchParams.get('session');
       return json(res, 200, { events: loopEvents.filter((e) => !session || e.session === session) });
@@ -1944,7 +1950,7 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
   // The remote stream starts with recent activity and the current agent state.
   function remoteSnapshot(emit, { days }) {
     emit('config', withLaya());
-    for (const entry of recentRemoteActivity(days)) emit('activity', entry);
+    for (const entry of recentRemoteActivity(days)) emit('activity', activityView(entry));
     for (const update of sessions.values()) emit(null, update);
     for (const ctx of contexts.values()) emit('context', ctx);
     for (const session of helpers.keys()) { const list = helperList(session); if (list.length) emit('helpers', { session, harness: sessions.get(session)?.harness, helpers: list }); }
@@ -1971,7 +1977,7 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
 
-    if (req.method === 'POST' && (url.pathname === '/hook' || url.pathname === '/event')) {
+    if (req.method === 'POST' && (url.pathname === '/hook' || url.pathname === '/event' || url.pathname === '/agent-detail-event')) {
       // Agents' hooks and scripts don't send an Origin; a web page does. Only this
       // computer's own pages may post, so another site can't fake activity or approvals.
       const origin = req.headers.origin;
@@ -1988,6 +1994,8 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
         } else if (url.pathname === '/hook' && url.searchParams.get('loop') === '1') {
           // bridge/loop-hook.js: only the fix loop (bridge/hook.js reports the activity).
           if (typeof event.hook_event_name === 'string' && event.session_id && enabled('claude')) reply = await fixLoop(event);
+        } else if (url.pathname === '/agent-detail-event') {
+          if (enabled('generic')) genericEvent(event, true);
         } else {
           const update = await handleEvent(event, url.searchParams.get('agent'));
           if (update) print(`${new Date().toLocaleTimeString()}  ${update.label ?? update.session.slice(0, 8)}  ${update.state}${update.text ? `  "${update.text}"` : ''}`);
@@ -2007,7 +2015,7 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
     if (url.pathname === '/events') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       res.write(`event: config\ndata: ${JSON.stringify(withLaya())}\n\n`);
-      for (const entry of activity.all()) res.write(`event: activity\ndata: ${JSON.stringify(entry)}\n\n`);
+      for (const entry of activity.all()) res.write(`event: activity\ndata: ${JSON.stringify(activityView(entry, true))}\n\n`);
       for (const update of sessions.values()) res.write(`data: ${JSON.stringify(update)}\n\n`);
       for (const ctx of contexts.values()) res.write(`event: context\ndata: ${JSON.stringify(ctx)}\n\n`);
       for (const session of helpers.keys()) { const list = helperList(session); if (list.length) res.write(`event: helpers\ndata: ${JSON.stringify({ session, harness: sessions.get(session)?.harness, helpers: list })}\n\n`); }

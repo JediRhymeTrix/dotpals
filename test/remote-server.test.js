@@ -245,6 +245,42 @@ async function readUntilReady(reader) {
   return text;
 }
 
+test('local agent excerpts reach the desktop stream only, not the API or a paired device', async () => {
+  const session = 'detail-privacy';
+  const record = (id, title, secret) => ({ session, harness: 'cline-cli', activity: { id, title, kind: 'prompt', localDetail: { title: secret } } });
+  const snapshot = async (res) => {
+    assert.equal(res.status, 200);
+    const reader = res.body.getReader();
+    try { return await readUntilReady(reader); } finally { await reader.cancel(); }
+  };
+  await M('/event', record('plain', 'Metadata', 'untrusted detailed text'));
+  await M('/agent-detail-event', record('detail', 'Local request', 'Preview password=example-secret-copy'));
+  const localUrl = `http://127.0.0.1:${ctx.main}`;
+  const desktop = await snapshot(await fetch(`${localUrl}/events`, { signal: AbortSignal.timeout(3000) }));
+  assert.match(desktop, /Preview password=\[REDACTED/);
+  assert.doesNotMatch(desktop, /example-secret-copy|untrusted detailed text|"localDetail"/);
+  const options = { headers: { cookie, 'accept-encoding': 'identity' }, signal: AbortSignal.timeout(3000) };
+  const peer = await snapshot(await R('/events', options));
+  assert.match(peer, /Local request/);
+  assert.doesNotMatch(peer, /Preview password|example-secret-copy|"localDetail"/);
+  for (const res of [await M('/api/activity'), await R('/api/activity', { headers: { cookie } })]) {
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(await res.text(), /Preview password|example-secret-copy|"localDetail"/);
+  }
+  const stream = (await R('/events', options)).body.getReader();
+  try {
+    await readUntilReady(stream);
+    await M('/agent-detail-event', record('live', 'Live metadata', 'Must not arrive on paired event stream'));
+    let text = '';
+    while (!text.includes('Live metadata')) {
+      const { value, done } = await stream.read();
+      assert.equal(done, false);
+      text += new TextDecoder().decode(value);
+    }
+    assert.doesNotMatch(text, /Must not arrive|"localDetail"/);
+  } finally { await stream.cancel(); }
+});
+
 test('the live stream: one write, resumable, and gone when the device is signed out', async () => {
   const res = await R('/events', { headers: { cookie, 'accept-encoding': 'identity' } });
   assert.equal(res.status, 200);
