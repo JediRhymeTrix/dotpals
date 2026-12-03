@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-02
+
+### Fixed
+
+- The LAN remote client accepts IPv4 and IPv6 connections. Local-only mode and existing pairings are unchanged.
+
 ## [0.15.1] - 2026-11-23
 
 ### Fixed
