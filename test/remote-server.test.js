@@ -5,6 +5,7 @@ import { createServer as createNet } from 'node:net';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 process.env.DOTPALS_CODEX = '0';
 process.env.DOTPALS_CLAUDE_LOGS = '0';
@@ -15,7 +16,7 @@ after(() => rm(home, { recursive: true, force: true }));
 
 const { saveConfig } = await import('../bridge/config.js');
 const { startBridge } = await import('../bridge/server.js');
-const { hostAllowed, pairingUrl, qrRows } = await import('../bridge/remote-server.js');
+const { createRemoteServer, hostAllowed, pairingUrl, qrRows } = await import('../bridge/remote-server.js');
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 // Ports the system says are free right now. A random pick from a range other test files also use sometimes landed on
@@ -58,6 +59,32 @@ test('the remote client answers on its own port; the bridge keeps its own', asyn
   assert.equal(state.port, ctx.remote);
   assert.equal((await R('/api/status')).status, 401);
   assert.equal((await R('/events')).status, 401);
+});
+
+test('LAN mode serves IPv4 and IPv6 without opening the event stream', async (t) => {
+  const remotePort = await port();
+  const config = { enabled: true, bind: 'lan', port: remotePort };
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const remote = createRemoteServer({ config: () => config, file: join(home, 'dual-stack.json'), root, version: 'test' });
+  t.after(() => remote.stop());
+  const read = (host, path) => new Promise((resolve, reject) => {
+    const req = get(`http://${host}:${remotePort}${path}`, { agent: false }, (res) => {
+      res.resume();
+      res.once('end', () => resolve(res.statusCode));
+      res.once('error', reject);
+    });
+    req.once('error', reject);
+  });
+  await remote.apply();
+  assert.equal(remote.state().running, true, remote.state().error);
+  assert.equal(await read('127.0.0.1', '/pair'), 200);
+  assert.equal(await read('[::1]', '/pair'), 200);
+  assert.equal(await read('[::1]', '/events'), 401);
+
+  config.bind = 'local';
+  await remote.apply();
+  assert.equal(await read('127.0.0.1', '/pair'), 200);
+  await assert.rejects(read('[::1]', '/pair'), { code: 'ECONNREFUSED' });
 });
 
 test('computer-side pairing needs this computer: the remote port cannot reach /api/remote', async () => {

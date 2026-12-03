@@ -364,7 +364,8 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
     s.maxConnections = 64;
     await new Promise((ok) => {
       s.once('error', (err) => { lastError = err.code === 'EADDRINUSE' ? `Port ${cfg.port} is already in use. Pick another in Settings → Remote.` : err.message; ok(); });
-      s.listen(cfg.port, cfg.bind === 'lan' ? '0.0.0.0' : '127.0.0.1', () => { server = s; runKey = key; watchAddresses(); log(`remote client → ${cfg.bind === 'lan' ? 'network' : 'this computer only'}, port ${cfg.port}`); ok(); });
+      // Let Node bind both address families in LAN mode, with an IPv4 fallback if IPv6 is unavailable.
+      s.listen({ port: cfg.port, host: cfg.bind === 'lan' ? undefined : '127.0.0.1' }, () => { server = s; runKey = key; watchAddresses(); log(`remote client → ${cfg.bind === 'lan' ? 'network' : 'this computer only'}, port ${cfg.port}`); ok(); });
     });
   }
 
