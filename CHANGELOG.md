@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.3] - 2026-12-05
+
+### Changed
+
+- The remote PWA Story shows the same compact recap as the desktop notch: agent state, test evidence and warnings, and up to three recent requests. Story links open the exact session. PWA worker build 10.
+
+### Fixed
+
+- Restore prompt, reply, and command excerpts in the local desktop dashboard. Paired devices and remote APIs do not receive these excerpts.
+
 ## [0.15.2] - 2026-12-02
 
 ### Fixed
