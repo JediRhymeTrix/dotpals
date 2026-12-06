@@ -1,19 +1,20 @@
 // The remote client's Talk panel: a notch-style island that drops from the top, with the Story of the
-// session you're looking at (the same plain sentence the notch gives a request) and Blu to talk to.
+// session you're looking at (the notch's compact recap) and Blu to talk to.
 // Blu is what the notch's Talk uses (/api/talk/buddy and /api/talk/plan). It needs this device's control
 // switch (what Blu answers can start work on the computer) and an AI set up for the job, and says so when
 // not. Starting work from here asks first: a plan card with Start, as on the computer.
-import { buildTurns, harnessName } from '/bridge/ui/recap.js';
-import { simple } from '/bridge/ui/story.js';
+import { harnessName, shortTime } from '/bridge/ui/recap.js';
 import { route } from '/bridge/ui/buddy.js';
 import { DotPal } from '/src/index.js';
 import { CAST } from './avatar-names.js';
-import { characterFor, keepEntries, needs, ordered, shownState, stateLine, storyOf, talkGate } from './pals-core.js';
+import { characterFor, needs, ordered, shownState, storyOf, storyTarget, talkGate } from './pals-core.js';
 
-const entries = new Map();
 let island = null;
 let picked = null;
 let busy = false;
+let repaint = 0;
+let choiceKey = '';
+let recapKey = '';
 
 const api = (path, body) => fetch(path, body === undefined ? { credentials: 'same-origin' } : { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-dotpals': '1' }, body: JSON.stringify(body) });
 const make = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
@@ -26,10 +27,6 @@ const smallPal = (character, size, state) => {
   return p;
 };
 const sessions = () => window.dotpalsPals?.sessions() ?? [];
-
-addEventListener('dotpals:activity', (e) => keepEntries(entries, e.detail));
-addEventListener('dotpals:reset', () => { entries.clear(); paintStory(); });
-for (const entry of window.dotpalsStream?.snapshot().activity ?? []) keepEntries(entries, entry);
 
 /** { ok, why } for a kind of ask: this device's control switch, and the AI the computer picked for it. */
 async function gate(job) {
@@ -59,9 +56,8 @@ function build() {
   const who = make('div', 'rc-who');
   who.setAttribute('role', 'group');
   who.setAttribute('aria-label', 'Session');
-  const text = make('p', 'rc-story-text');
-  const warn = make('ul', 'rc-warn');
-  story.append(who, text, warn);
+  const recap = make('div', 'rc-recap');
+  story.append(who, recap);
 
   const form = make('form', 'rc-ask');
   const input = make('textarea');
@@ -82,26 +78,65 @@ function build() {
   form.onsubmit = (e) => { e.preventDefault(); ask(input.value.trim()); };
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); form.requestSubmit(); } });
   document.body.append(el);
-  return { el, blu, who, text, warn, input, send, note, answer };
+  return { el, blu, who, recap, input, send, note, answer };
 }
 
 function paintStory() {
   if (!island || island.el.hidden) return;
-  const list = ordered(new Map(sessions().map((s) => [s.id, s])));
-  if (!list.some((s) => s.id === picked)) picked = list[0]?.id ?? null;
-  island.who.replaceChildren(...list.slice(0, 6).map((s) => {
-    const b = make('button', 'rc-chip');
-    b.type = 'button';
-    b.setAttribute('aria-pressed', String(s.id === picked));
-    b.append(smallPal(characterFor(s.harness, CAST), 24, shownState(s)), make('span', 'n', `${harnessName(s.harness)}${s.label ? ` · ${s.label}` : ''}`));
-    b.onclick = () => { picked = s.id; paintStory(); };
-    return b;
-  }));
-  const s = list.find((x) => x.id === picked);
-  const story = s ? storyOf(entries, s.id, { buildTurns, simple }) : null;
-  // Waiting for you is what matters most: say what it's asking, not the request's summary ("Thinking…").
-  island.text.textContent = s?.state === 'waiting' ? stateLine(s) : story?.text ?? (s ? stateLine(s) : 'No agents are running right now.');
-  island.warn.replaceChildren(...(story?.warnings ?? []).map((w) => make('li', '', w)));
+  const all = new Map(sessions().map((s) => [s.id, s]));
+  const list = ordered(all);
+  if (!picked) picked = list[0]?.id ?? null;
+  const entries = window.dotpalsStream?.snapshot().activity ?? [];
+  const entry = picked && entries.findLast((e) => e.session === picked);
+  const session = all.get(picked) ?? (entry && { id: picked, harness: entry.harness, label: entry.label });
+  const choices = list.filter((s) => s.id !== picked).slice(0, session ? 5 : 6);
+  if (session) choices.unshift(session);
+  const key = JSON.stringify(choices.map((s) => [s.id, s.harness, s.label, shownState(s), s.id === picked]));
+  if (choiceKey !== key) {
+    choiceKey = key;
+    const focused = [...island.who.children].find((b) => b === document.activeElement)?.dataset.session;
+    island.who.replaceChildren(...choices.map((s) => agentChip(s)));
+    if (focused) [...island.who.children].find((b) => b.dataset.session === focused)?.focus({ preventScroll: true });
+  }
+  const story = session && storyOf(entries, session);
+  const nextRecap = JSON.stringify([picked, story]);
+  if (recapKey === nextRecap) return;
+  recapKey = nextRecap;
+  const current = make('p', 'rc-story-text', story?.current || (story ? 'No live status for this session.' : picked ? 'No activity available for this session yet.' : 'No agents are running right now.'));
+  const nodes = [current];
+  if (story?.tests) nodes.push(make('p', `rc-test ${story.tests.level}`, story.tests.text));
+  if (story?.recent.length) nodes.push(make('h3', 'rc-recent-label', 'Recent requests'));
+  for (const turn of story?.recent ?? []) {
+    const card = make('article', 'rc-turn');
+    card.append(make('small', '', shortTime(turn.at)), make('p', `rc-story-text ${turn.status}`, turn.text));
+    if (turn.warnings.length) {
+      const warnings = make('ul', 'rc-warn');
+      warnings.append(...turn.warnings.map((w) => make('li', '', w)));
+      card.append(warnings);
+    }
+    nodes.push(card);
+  }
+  island.recap.replaceChildren(...nodes);
+}
+
+function agentChip(s) {
+  const b = make('button', 'rc-chip');
+  b.type = 'button';
+  b.dataset.session = s.id;
+  b.setAttribute('aria-pressed', String(s.id === picked));
+  b.append(smallPal(characterFor(s.harness, CAST), 24, shownState(s)), make('span', 'n', `${harnessName(s.harness)}${s.label ? ` · ${s.label}` : ''}`));
+  b.onclick = () => {
+    if (storyTarget(location.hash)) history.replaceState(null, '', `#story/${encodeURIComponent(s.id)}`);
+    picked = s.id;
+    paintStory();
+  };
+  return b;
+}
+
+function queueStory() {
+  if (!repaint && island && !island.el.hidden && document.visibilityState === 'visible') {
+    repaint = requestAnimationFrame(() => { repaint = 0; paintStory(); });
+  }
 }
 
 async function ask(text) {
@@ -163,21 +198,31 @@ function card(plan) {
   island.answer.append(box);
 }
 
-export function show() {
+export function show(session = null) {
   island ??= build();
+  picked = session;
   island.el.hidden = false;
   document.documentElement.dataset.talk = 'open';
   paintStory();
   // A keyboard that opens by itself would cover the story: on a touch screen, focus the panel and let them tap the box.
-  if (matchMedia('(pointer: coarse)').matches) island.el.focus({ preventScroll: true }); else island.input.focus({ preventScroll: true });
+  if (session || matchMedia('(pointer: coarse)').matches) island.el.focus({ preventScroll: true }); else island.input.focus({ preventScroll: true });
   gate('buddy').then((g) => { if (island && !island.el.hidden && !busy) island.note.textContent = g.why; });
 }
 export function hide() {
   if (!island) return;
   island.el.hidden = true;
+  if (storyTarget(location.hash)) history.replaceState(null, '', '#overview');
   delete document.documentElement.dataset.talk;
   document.getElementById('rc-talk-btn')?.focus();
 }
 addEventListener('dotpals:talk', () => (island && !island.el.hidden ? hide() : show()));
-addEventListener('dotpals:state', paintStory);
-addEventListener('dotpals:activity', paintStory);
+for (const event of ['dotpals:state', 'dotpals:activity']) addEventListener(event, queueStory);
+addEventListener('dotpals:reset', () => { picked = storyTarget(location.hash); paintStory(); });
+document.addEventListener('visibilitychange', queueStory);
+
+function openStoryLink() {
+  const target = storyTarget(location.hash);
+  if (target) show(target);
+}
+addEventListener('hashchange', openStoryLink);
+openStoryLink();

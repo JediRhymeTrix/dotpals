@@ -93,6 +93,15 @@ main { touch-action: pan-y pinch-zoom; }
 .rc-who { display: flex; gap: 6px; overflow-x: auto; padding: 14px 0 4px; scrollbar-width: none; }
 .rc-who::-webkit-scrollbar { display: none; }
 .rc-story-text { margin: 4px 0 0; font-size: 15px; line-height: 1.45; }
+.rc-recap { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.rc-recap > .rc-story-text { font-weight: 600; }
+.rc-test { margin: 0; font-size: 13px; color: var(--muted); }
+.rc-test.ok { color: var(--ok); }
+.rc-test.warn { color: var(--warn); }
+.rc-test.bad, .rc-turn .failed { color: var(--bad); }
+.rc-recent-label { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+.rc-turn { border: 1px solid var(--line); border-radius: 14px; padding: 8px 12px; background: var(--panel); }
+.rc-turn small { color: var(--muted); }
 .rc-warn { margin: 6px 0 0; padding-left: 18px; color: var(--warn); font-size: 13px; }
 .rc-ask { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .rc-ask textarea { min-height: 48px; resize: none; border-radius: 14px; font: inherit; }

@@ -7,7 +7,7 @@
 const VERSION = '__VERSION__';
 // Bumped when what this worker DOES changes (VERSION only changes with a release): the page tells a stale copy apart by it
 // (push-words.js WORKER_BUILD must match).
-const BUILD = 9;
+const BUILD = 10;
 // From this build on a new worker WAITS until the page says "update now" (message SKIP_WAITING), as the pdsvc dashboard does:
 // the user picks the moment, nothing reloads under them. A page older than this has no Update button, so one that finds it
 // installing over such a worker takes over at once, this one time (see install).
