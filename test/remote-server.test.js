@@ -52,6 +52,67 @@ async function pair(name = 'Pixel Fold') {
   const set = res.headers.get('set-cookie');
   return { res, made, cookie: set?.split(';')[0] };
 }
+
+test('Android link requires browser approval, scopes stream data, and follows browser revocation', async () => {
+  const { createHash, randomBytes } = await import('node:crypto');
+  const browser = (await pair('Companion parent')).cookie;
+  const proof = randomBytes(32).toString('hex');
+  const challenge = createHash('sha256').update(proof).digest('hex');
+  const origin = `http://127.0.0.1:${ctx.remote}`;
+  const approve = (headers = {}) => R('/api/remote/me/companion', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-dotpals': '1', origin, ...headers },
+    body: JSON.stringify({ challenge }),
+  });
+  assert.equal((await R('/companion/link')).status, 200);
+  assert.equal((await post('/companion/claim', { proof })).status, 403);
+  assert.equal((await approve()).status, 401);
+  assert.equal((await approve({ cookie: browser, origin: 'https://other.invalid' })).status, 403);
+  assert.equal((await approve({ cookie: browser })).status, 200);
+  assert.equal((await post('/companion/claim', { proof: challenge })).status, 403);
+  const claimed = await post('/companion/claim', { proof });
+  assert.equal(claimed.status, 200);
+  assert.equal(claimed.headers.get('set-cookie'), null);
+  const { credential } = await claimed.json();
+  const authorization = `Bearer ${credential}`;
+  assert.match(credential, /^companion:/);
+  assert.equal((await R('/events', { headers: { authorization: authorization.replace('companion:', '') } })).status, 401);
+  assert.equal((await post('/companion/claim', { proof })).status, 403);
+  for (const path of ['/events', '/api/remote/me', '/api/activity', '/api/config', '/api/sessions']) {
+    assert.equal((await R(path, { headers: { authorization } })).status, 403, path);
+  }
+  assert.equal((await approve({ authorization })).status, 403);
+  const controller = new AbortController();
+  try {
+    const session = 'companion-test-session';
+    await M('/event', { session, harness: 'cline', state: 'working', text: 'private snapshot text' });
+    const stream = await R('/api/remote/companion/events', { headers: { authorization }, signal: controller.signal });
+    assert.equal(stream.status, 200);
+    const reader = stream.body.getReader();
+    const decoder = new TextDecoder();
+    const readUntil = async (marker) => {
+      let data = '';
+      while (!data.includes(marker)) {
+        const next = await reader.read();
+        assert.equal(next.done, false);
+        data += decoder.decode(next.value, { stream: true });
+      }
+      return data;
+    };
+    const initial = await readUntil('event: ready');
+    assert.doesNotMatch(initial, /private snapshot text|event: (activity|config|context)/);
+    assert.ok(initial.includes(JSON.stringify({ session, harness: 'cline', state: 'working' })));
+    await M('/event', { session, harness: 'cline', state: 'waiting', label: 'private project', text: 'private live text' });
+    const update = await readUntil('"state":"waiting"');
+    assert.ok(update.includes(JSON.stringify({ session, harness: 'cline', state: 'waiting' })));
+    assert.doesNotMatch(update, /private project|private live text/);
+    const id = credential.split('.')[0].replace('companion:', '');
+    const devices = (await (await M('/api/remote')).json()).devices;
+    assert.ok(devices.find((d) => d.id === id)?.companionOf);
+    assert.equal((await post('/api/remote/me/signout', {}, browser)).status, 200);
+    assert.equal((await reader.read()).done, true);
+    assert.equal((await R('/api/remote/companion/events', { headers: { authorization } })).status, 401);
+  } finally { controller.abort(); }
+});
 test('the remote client answers on its own port; the bridge keeps its own', async () => {
   assert.equal((await M('/api/status')).status, 200);
   const state = await (await M('/api/remote')).json();

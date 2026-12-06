@@ -1948,7 +1948,11 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
     return activity.all().filter((entry) => (entry.at ?? 0) >= since);
   };
   // The remote stream starts with recent activity and the current agent state.
-  function remoteSnapshot(emit, { days }) {
+  function remoteSnapshot(emit, { days, statesOnly = false }) {
+    if (statesOnly) {
+      for (const update of sessions.values()) emit(null, update);
+      return;
+    }
     emit('config', withLaya());
     for (const entry of recentRemoteActivity(days)) emit('activity', activityView(entry));
     for (const update of sessions.values()) emit(null, update);

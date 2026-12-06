@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-05
+
+### Added
+
+- Link the Android companion from an already-paired browser without a second pairing code. The companion can read live session state, but not Story history or remote controls. Signing out the browser revokes its linked companions.
+
 ## [0.15.3] - 2026-12-05
 
 ### Changed

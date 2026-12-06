@@ -149,6 +149,8 @@ function init() {
       const lp = d.lastPush;
       const pushNote = !d.push ? 'Notifications off.' : lp ? `Notifications on. Last: ${pushVerdict(lp, when(lp.at))}` : 'Notifications on.';
       box.append(row(status, pushNote, name));
+      if (d.companionOf) box.append(row('Android companion', 'Linked by a paired browser. Live session state only.'));
+      else
       box.append(row('Let this device control', 'Off: it can look and change appearance. On: it can also hand off sessions, rewind and start coding tasks. Permission prompts and Apps stay on the desktop.',
         sw(d.control, async (i) => { if (i.checked && !confirm(`Let “${d.name}” control dotpals, including starting coding tasks?`)) { i.checked = false; return; } state = await call(`/api/remote/devices/${d.id}`, { control: i.checked }); draw(); }, `Let ${d.name} control`)));
       const acts = el('div', 'acts'); acts.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;padding-bottom:8px';

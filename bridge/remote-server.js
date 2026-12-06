@@ -26,6 +26,11 @@ import { caFingerprint, certDir, ensureCerts, localName, privateAddresses } from
 const gzipAsync = promisify(gzipCb);
 const COOKIE = 'dp_device';
 const YEAR_AND_A_BIT = 400 * 86400; // the longest a browser keeps a cookie
+const companionStates = new Set(['idle', 'listening', 'thinking', 'working', 'speaking', 'waiting', 'done', 'error', 'sleeping']);
+const companionState = (event, data) => {
+  if ((event != null && event !== 'message') || typeof data?.session !== 'string' || !companionStates.has(data.state)) return null;
+  return { session: data.session, harness: typeof data.harness === 'string' ? data.harness : '', state: data.state };
+};
 const cookieOf = (req) => /(?:^|;\s*)dp_device=([\w.-]{20,140})/.exec(req.headers.cookie ?? '')?.[1] ?? null;
 const SECURITY = {
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY',
@@ -105,7 +110,9 @@ const shim = (req, text) => Object.assign(Readable.from([Buffer.from(text)]), { 
 export function createRemoteServer({ config, file, certHome, root, version, api, snapshot, turn, log = () => {}, pushSend, renewMs = 60_000, addressesNow = privateAddresses, certs = ensureCerts }) {
   const remote = createRemote({ file });
   const hub = createHub();
+  const companionHub = createHub();
   const claims = createLimiter({ max: 8, windowMs: 60_000 });
+  const companionClaims = createLimiter({ max: 8, windowMs: 60_000 });
   const pushTests = createLimiter({ max: 5, windowMs: 60_000 });
   let server = null;
   let runKey = '';
@@ -115,6 +122,8 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
   const onEvent = (event, data) => {
     if (!server) return;
     if (visibleEvents.has(event)) hub.publish(event, data);
+    const state = companionState(event, data);
+    if (state) companionHub.publish(null, state);
     pusher.handle(event, data);
   };
 
@@ -130,7 +139,7 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
   const TAIL = '<script type="module" src="/bridge/remote/client.js"></script>\n';
   const transform = (target, text) => {
     if (target.endsWith('/sw.js')) return text.replace('__VERSION__', version);
-    if (!target.endsWith('.html') || target.endsWith('/pair.html')) return text;
+    if (!target.endsWith('.html') || target.endsWith('/pair.html') || target.endsWith('/companion.html')) return text;
     return text.replace(/<meta name="viewport"[^>]*>/, '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">')
       .replace('</head>', () => `${HEAD}\n</head>`).replace('</body>', () => `${TAIL}</body>`);
   };
@@ -178,6 +187,26 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
     return out(res, 200, { ok: true, name: remote.device(made.id)?.name }, { 'set-cookie': cookieHeader(`${made.id}.${made.secret}`, YEAR_AND_A_BIT, secure) });
   }
 
+  async function claimCompanion(req, res) {
+    if (!isSecure(req) || req.headers['x-dotpals'] !== '1' || req.headers.origin || req.headers.cookie) return out(res, 403, { error: 'forbidden' });
+    if (!companionClaims.hit(req.socket.remoteAddress ?? '')) return out(res, 429, { error: 'Wait a minute and try again.' });
+    let body;
+    try { body = await readJson(req, 1024); } catch (err) { return out(res, err.status ?? 400, { error: err.message }); }
+    const made = remote.claimCompanion(body.proof);
+    if (!made) return out(res, 403, { error: 'Link not approved, expired, or already used.' });
+    return out(res, 200, { credential: `companion:${made.id}.${made.secret}` });
+  }
+
+  function revoke(id) {
+    for (const d of remote.devices()) {
+      if (d.id !== id && d.companionOf !== id) continue;
+      hub.drop(d.id);
+      companionHub.drop(d.id);
+      pusher.forget(d.id);
+    }
+    return remote.revoke(id);
+  }
+
   /** Gzip an API answer when the device accepts it: the bridge's handlers answer with writeHead(...).end(json). */
   function compressApi(req, res) {
     for (const [key, value] of Object.entries(SECURITY)) res.setHeader(key, value);
@@ -221,6 +250,11 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
     }
     if (path === '/api/remote/me/ack') return out(res, 200, { ok: pusher.ack(id, body) });
     if (path === '/api/remote/me/prefs') return out(res, 200, remote.update(id, { prefs: body.prefs, name: body.name }));
+    if (path === '/api/remote/me/companion') {
+      if (!cookieOf(req) || !req.headers.origin) return out(res, 403, { error: 'Approve from the paired browser.' });
+      if (!remote.approveCompanion(id, body.challenge)) return out(res, 409, { error: 'Could not approve this link. Start again in Android and check the paired device limit.' });
+      return out(res, 200, { ok: true });
+    }
     if (path === '/api/remote/me/test') {
       if (!remote.device(id)?.push) return out(res, 409, { error: 'Notifications are not enabled on this device.' });
       if (!pushTests.hit(id)) return out(res, 429, { error: 'Wait a minute before sending another test.' });
@@ -228,9 +262,8 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
       return out(res, 200, { ok: true });
     }
     if (path === '/api/remote/me/signout') {
-      remote.revoke(id);
-      hub.drop(id);
-      pusher.forget(id);
+      revoke(id);
+      if (device.companionOf) return out(res, 200, { ok: true });
       return out(res, 200, { ok: true }, { 'set-cookie': cookieHeader('', 0, true), 'clear-site-data': '"cache", "storage"' });
     }
     return out(res, 404, { error: 'not found' });
@@ -245,6 +278,13 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
       snapshot: (emit) => snapshot(emit, { days: config().historyDays }),
     });
   };
+  const companionLive = (req, res, device) => companionHub.join(req, res, {
+    deviceId: device.id,
+    snapshot: (emit) => snapshot((event, data) => {
+      const state = companionState(event, data);
+      if (state) emit(null, state);
+    }, { statesOnly: true }),
+  });
 
   async function handle(req, res) {
     const cfg = config();
@@ -252,6 +292,7 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
     const url = new URL(req.url, 'http://x');
     const path = url.pathname;
     if (req.method === 'POST' && path === '/pair/claim') return claim(req, res);
+    if (req.method === 'POST' && path === '/companion/claim') return claimCompanion(req, res);
     if (!['GET', 'HEAD', 'POST'].includes(req.method)) return res.writeHead(405, SECURITY).end();
     if (!isSecure(req)) return out(res, 426, { error: 'HTTPS is required for remote access.' });
 
@@ -268,6 +309,7 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
     const verdict = permission(device, req.method, path);
     if (verdict === 'blocked') return out(res, 403, { error: 'not available from a paired device' });
     if (verdict === 'control') return out(res, 403, { error: 'control', message: 'This device can look but not change things. Turn on “Let this device control” for it, on the computer (Settings → Remote).' });
+    if (path === '/api/remote/companion/events') return device.companionOf && !cookieOf(req) ? companionLive(req, res, device) : out(res, 403, { error: 'Requires an Android companion credential.' });
 
     if (path === '/events') return live(req, res, device);
     if (path === '/api/remote/me' || path.startsWith('/api/remote/me/')) return meApi(req, res, path, device);
@@ -377,7 +419,7 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
       secure: servesTls(cfg) || /^https:/.test(cfg.publicUrl ?? ''), publicUrl: cfg.publicUrl || '',
       // Where a phone on your network would look: the addresses, the name, and (with our own certificate) the CA to trust.
       lan: cfg.bind === 'lan' ? { addresses: cfg.tlsAuto ? privateAddresses() : lanAddresses(), name: localName(), auto: !!cfg.tlsAuto, caFile: cfg.tlsAuto ? join(dir(), 'ca.pem') : null, caFingerprint: cfg.tlsAuto ? caFingerprint(dir()) : null, note: certNote } : null,
-      addresses: cfg.bind === 'lan' ? lanAddresses() : [], devices: remote.devices().map((d) => ({ ...d, open: hub.open(d.id), lastPush: pusher.last(d.id), pushes: pusher.history(d.id) })), waiting: remote.waiting(), streams: hub.size(),
+      addresses: cfg.bind === 'lan' ? lanAddresses() : [], devices: remote.devices().map((d) => ({ ...d, open: hub.open(d.id) || companionHub.open(d.id), lastPush: pusher.last(d.id), pushes: pusher.history(d.id) })), waiting: remote.waiting(), streams: hub.size() + companionHub.size(),
     });
     if (req.method === 'GET' && path === '/api/remote') return json(res, 200, view());
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
@@ -394,10 +436,10 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
       return json(res, 200, { code: token, expiresAt, url, byName, secure: /^https:/.test(url), qr: qrRows(url) });
     }
     if (path === '/api/remote/pair/cancel') { remote.cancelPairing(); return json(res, 200, { ok: true }); }
-    if (path === '/api/remote/revoke-all') { for (const d of remote.devices()) { hub.drop(d.id); pusher.forget(d.id); } remote.revokeAll(); return json(res, 200, view()); }
+    if (path === '/api/remote/revoke-all') { for (const d of remote.devices()) { hub.drop(d.id); companionHub.drop(d.id); pusher.forget(d.id); } remote.revokeAll(); return json(res, 200, view()); }
     const one = /^\/api\/remote\/devices\/([\w-]{8,32})(?:\/(revoke|test))?$/.exec(path);
     if (!one) return json(res, 404, { error: 'not found' });
-    if (one[2] === 'revoke') { hub.drop(one[1]); pusher.forget(one[1]); return json(res, remote.revoke(one[1]) ? 200 : 404, view()); }
+    if (one[2] === 'revoke') return json(res, revoke(one[1]) ? 200 : 404, view());
     if (one[2] === 'test') { pusher.test(one[1]).catch(() => {}); return json(res, 200, { ok: true }); }
     const updated = remote.update(one[1], { name: body.name, control: body.control, prefs: body.prefs });
     return updated ? json(res, 200, view()) : json(res, 404, { error: 'no such device' });

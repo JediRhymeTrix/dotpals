@@ -39,9 +39,15 @@ export function cleanSubscription(sub) {
 const READS = new Set(['/events', '/api/activity', '/api/agents', '/api/brain', '/api/config', '/api/git', '/api/loop', '/api/remote/me', '/api/sessions', '/api/status', '/api/usage']);
 const SELF = new Set(['/api/remote/me/prefs', '/api/remote/me/signout', '/api/remote/me/push', '/api/remote/me/ack', '/api/remote/me/test']);
 const CONTROL = new Set(['/api/brain/test', '/api/handoff', '/api/rewind/preview', '/api/rewind', '/api/rewind/undo', '/api/talk/buddy', '/api/talk/plan', '/api/talk/start']);
+const LINK_APPROVAL = '/api/remote/me/companion';
+const COMPANION_EVENTS = '/api/remote/companion/events';
+const SIGNOUT = '/api/remote/me/signout';
 
 /** 'ok', 'control' (needs the device's control switch) or 'blocked'. */
 export function permission(device, method, path) {
+  if (device?.companionOf) return (method === 'GET' && path === COMPANION_EVENTS) || (method === 'POST' && path === SIGNOUT) ? 'ok' : 'blocked';
+  if (path === COMPANION_EVENTS) return method === 'GET' ? 'ok' : 'blocked';
+  if (path === LINK_APPROVAL) return method === 'POST' ? 'ok' : 'blocked';
   if (method === 'GET') return READS.has(path) ? 'ok' : 'blocked';
   if (method !== 'POST') return 'blocked';
   if (SELF.has(path) || path === '/api/config') return 'ok';
@@ -124,13 +130,24 @@ export function createRemote({ file, now = Date.now } = {}) {
     if (platform() !== 'win32') { try { chmodSync(path, 0o600); } catch {} }
   };
   const pending = new Map(); // sha(token) hex → expiresAt
+  const links = new Map(); // sha(Android proof) hex → { parent, expiresAt }
   let wrote = 0;
 
   const view = (d) => ({
     id: d.id, name: d.name, createdAt: d.createdAt, lastSeen: d.lastSeen, control: !!d.control,
     push: !!d.push, prefs: cleanPrefs(d.prefs),
+    ...(d.companionOf ? { companionOf: d.companionOf } : {}),
   });
   const find = (id) => load().devices.find((d) => d.id === id);
+  const add = (name, companionOf) => {
+    const d = load();
+    if (d.devices.length >= MAX_DEVICES) return null;
+    const id = b64u(randomBytes(9));
+    const secret = b64u(randomBytes(32));
+    d.devices.push({ id, name, hash: sha(companionOf ? `companion:${secret}` : secret).toString('hex'), createdAt: now(), lastSeen: now(), control: false, push: null, prefs: { ...DEFAULT_PREFS }, ...(companionOf ? { companionOf } : {}) });
+    save();
+    return { id, secret };
+  };
 
   return {
     vapid() {
@@ -155,21 +172,34 @@ export function createRemote({ file, now = Date.now } = {}) {
       const at = pending.get(h);
       pending.delete(h);
       if (!at || at <= now()) return null;
-      const d = load();
-      if (d.devices.length >= MAX_DEVICES) return null;
-      const id = b64u(randomBytes(9));
-      const secret = b64u(randomBytes(32));
-      d.devices.push({ id, name: clipText(name, 40) || 'Device', hash: sha(secret).toString('hex'), createdAt: now(), lastSeen: now(), control: false, push: null, prefs: { ...DEFAULT_PREFS } });
-      save();
-      return { id, secret };
+      return add(clipText(name, 40) || 'Device');
     },
-    /** The device behind an `Authorization: Bearer <id>.<secret>` header, or null. */
+    approveCompanion(parent, challenge) {
+      if (typeof challenge !== 'string' || !/^[a-f0-9]{64}$/.test(challenge)) return false;
+      const browser = find(parent);
+      if (!browser || browser.companionOf) return false;
+      for (const [key, grant] of links) if (grant.expiresAt <= now()) links.delete(key);
+      if (links.get(challenge)?.parent === parent) return true;
+      if (links.has(challenge) || links.size >= MAX_DEVICES || load().devices.length >= MAX_DEVICES) return false;
+      links.set(challenge, { parent, expiresAt: now() + PAIR_TTL });
+      return true;
+    },
+    claimCompanion(proof) {
+      if (typeof proof !== 'string' || !/^[a-f0-9]{64}$/.test(proof)) return null;
+      const challenge = sha(proof).toString('hex');
+      const grant = links.get(challenge);
+      if (!grant) return null;
+      links.delete(challenge);
+      if (grant.expiresAt <= now() || !find(grant.parent)) return null;
+      return add('dotpals Android', grant.parent);
+    },
+    /** Linked credentials have a prefix that older bridges cannot authenticate. */
     authenticate(header) {
-      const m = /^Bearer ([\w-]{8,32})\.([\w-]{20,100})$/.exec(String(header ?? ''));
-      const d = m && find(m[1]);
-      if (!d) return null;
+      const m = /^Bearer (companion:)?([\w-]{8,32})\.([\w-]{20,100})$/.exec(String(header ?? ''));
+      const d = m && find(m[2]);
+      if (!d || Boolean(m[1]) !== Boolean(d.companionOf) || (d.companionOf && !find(d.companionOf))) return null;
       const a = Buffer.from(d.hash, 'hex');
-      const b = sha(m[2]);
+      const b = sha(d.companionOf ? `companion:${m[3]}` : m[3]);
       if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
       d.lastSeen = now();
       if (now() - wrote > 10 * 60_000) { wrote = now(); save(); } // not on every request
@@ -196,6 +226,7 @@ export function createRemote({ file, now = Date.now } = {}) {
     update(id, patch = {}) {
       const d = find(id);
       if (!d) return null;
+      if (d.companionOf && (patch.control !== undefined || patch.push !== undefined || patch.prefs !== undefined)) return null;
       if (typeof patch.name === 'string' && clipText(patch.name, 40)) d.name = clipText(patch.name, 40);
       if (typeof patch.control === 'boolean') d.control = patch.control;
       if (patch.prefs) d.prefs = cleanPrefs(patch.prefs, d.prefs);
@@ -207,10 +238,11 @@ export function createRemote({ file, now = Date.now } = {}) {
     revoke(id) {
       const d = load();
       const n = d.devices.length;
-      d.devices = d.devices.filter((x) => x.id !== id);
+      d.devices = d.devices.filter((x) => x.id !== id && x.companionOf !== id);
+      for (const [key, grant] of links) if (grant.parent === id) links.delete(key);
       if (d.devices.length !== n) save();
       return d.devices.length !== n;
     },
-    revokeAll() { load().devices = []; save(); },
+    revokeAll() { links.clear(); load().devices = []; save(); },
   };
 }

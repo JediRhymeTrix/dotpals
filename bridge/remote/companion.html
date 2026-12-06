@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Link Android companion · dotpals</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui; background: #0b0b0e; color: #f2f2f5; }
+  main { max-width: 28rem; margin: 12vh auto 0; padding: 1.25rem; }
+  p { line-height: 1.5; }
+  output { font: bold 1.4rem monospace; letter-spacing: .1em; }
+  button { font: inherit; padding: .65rem 1rem; border-radius: .65rem; }
+  a { color: #6cb6ff; }
+</style>
+<main>
+  <h1>Link Android companion</h1>
+  <p>Approve only if you just opened this page from dotpals on Android and the labels match.</p>
+  <p>Match this label in the app: <output id="label">—</output></p>
+  <p>The companion can read live session states. It cannot access the browser's pairing, Story history, or remote controls.</p>
+  <button id="approve" disabled>Link Android companion</button>
+  <p id="status" role="status"></p>
+  <a href="/">Back to dotpals</a>
+</main>
+<script type="module" src="/bridge/remote/companion.js"></script>
+</html>
