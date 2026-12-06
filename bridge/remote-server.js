@@ -20,6 +20,7 @@ import { createHub } from './remote-hub.js';
 import { createPusher } from './remote-push.js';
 import { sendPush } from './webpush.js';
 import { createLimiter, createRemote, permission, remotePatch } from './remote.js';
+import { clip, folderName } from './activity.js';
 import qrcode from './vendor/qrcode.js';
 import { caFingerprint, certDir, ensureCerts, localName, privateAddresses } from './remote-cert.js';
 
@@ -27,9 +28,13 @@ const gzipAsync = promisify(gzipCb);
 const COOKIE = 'dp_device';
 const YEAR_AND_A_BIT = 400 * 86400; // the longest a browser keeps a cookie
 const companionStates = new Set(['idle', 'listening', 'thinking', 'working', 'speaking', 'waiting', 'done', 'error', 'sleeping']);
-const companionState = (event, data) => {
+const companionState = (event, data, story) => {
   if ((event != null && event !== 'message') || typeof data?.session !== 'string' || !companionStates.has(data.state)) return null;
-  return { session: data.session, harness: typeof data.harness === 'string' ? data.harness : '', state: data.state };
+  const latest = story(data.session);
+  const name = typeof data.label === 'string' ? data.label : latest?.label;
+  const label = typeof name === 'string' ? clip(folderName(name)?.trim(), 64) : '';
+  return { session: data.session, harness: typeof data.harness === 'string' ? data.harness : '', state: data.state,
+    ...(label ? { label } : {}), ...(latest?.detail ? { detail: latest.detail } : {}) };
 };
 const cookieOf = (req) => /(?:^|;\s*)dp_device=([\w.-]{20,140})/.exec(req.headers.cookie ?? '')?.[1] ?? null;
 const SECURITY = {
@@ -107,7 +112,7 @@ const REPO = 'https://github.com/rikinshah787/dotpals'; // VAPID requires a cont
 
 /** A body shaped like the original request, for handing the bridge a changed one. */
 const shim = (req, text) => Object.assign(Readable.from([Buffer.from(text)]), { method: req.method, url: req.url, headers: { ...req.headers, 'content-length': String(Buffer.byteLength(text)) } });
-export function createRemoteServer({ config, file, certHome, root, version, api, snapshot, turn, log = () => {}, pushSend, renewMs = 60_000, addressesNow = privateAddresses, certs = ensureCerts }) {
+export function createRemoteServer({ config, file, certHome, root, version, api, snapshot, turn, companionSession = () => null, companionStory = () => null, log = () => {}, pushSend, renewMs = 60_000, addressesNow = privateAddresses, certs = ensureCerts }) {
   const remote = createRemote({ file });
   const hub = createHub();
   const companionHub = createHub();
@@ -122,8 +127,13 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
   const onEvent = (event, data) => {
     if (!server) return;
     if (visibleEvents.has(event)) hub.publish(event, data);
-    const state = companionState(event, data);
-    if (state) companionHub.publish(null, state);
+    if (companionHub.size()) {
+      // A Story step can change without a state transition. Only rebroadcast its session's scoped view.
+      const state = event === 'activity'
+        ? companionState(null, companionSession(data.session), companionStory)
+        : companionState(event, data, companionStory);
+      if (state) companionHub.publish(null, state);
+    }
     pusher.handle(event, data);
   };
 
@@ -281,7 +291,7 @@ export function createRemoteServer({ config, file, certHome, root, version, api,
   const companionLive = (req, res, device) => companionHub.join(req, res, {
     deviceId: device.id,
     snapshot: (emit) => snapshot((event, data) => {
-      const state = companionState(event, data);
+      const state = companionState(event, data, companionStory);
       if (state) emit(null, state);
     }, { statesOnly: true }),
   });

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.5] - 2026-12-05
+
+### Added
+
+- Android Live Updates can show the project name and a short Story update, such as **Editing files** or **Tests passed**. The companion feed does not expose full paths, commands, tool output, or Story history.
+
 ## [0.15.4] - 2026-12-05
 
 ### Added

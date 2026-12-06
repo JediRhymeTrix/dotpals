@@ -1966,6 +1966,24 @@ export function startBridge({ port = Number(process.env.DOTPALS_PORT || process.
     root, version, log: print,
     api: (req, res, path) => { remoteRequests.add(req); return api(req, res, path); },
     snapshot: remoteSnapshot,
+    companionSession: (session) => sessions.get(session),
+    companionStory: (session) => {
+      const step = activity.findLast(session, (e) => e.kind !== 'compact');
+      let detail;
+      switch (step?.kind) {
+        case 'edit': case 'write': detail = 'edit'; break;
+        case 'read': detail = 'read'; break;
+        case 'search': case 'web': detail = 'search'; break;
+        case 'plan': detail = 'plan'; break;
+        case 'agent': detail = 'agent'; break;
+        case 'run':
+          detail = stepType(step) === 'test'
+            ? (step.status === 'running' ? 'test_running' : step.status === 'ok' ? 'test_passed' : step.status === 'failed' ? 'test_failed' : 'test_finished')
+            : (step.status === 'running' ? 'run' : 'run_finished');
+          break;
+      }
+      return { label: step?.label ?? folderName(sessionMeta.get(session)?.cwd), detail };
+    },
     // The request that just ended in this session, for "Claude is done" pushes.
     turn: (session) => {
       const done = activity.findLast(session, (e) => e.kind === 'done');

@@ -84,7 +84,9 @@ test('Android link requires browser approval, scopes stream data, and follows br
   const controller = new AbortController();
   try {
     const session = 'companion-test-session';
-    await M('/event', { session, harness: 'cline', state: 'working', text: 'private snapshot text' });
+    const cwd = 'C:\\Users\\private-parent\\dotpals';
+    await M('/event', { session, harness: 'cline', state: 'working', cwd, text: 'private snapshot text',
+      activity: { id: 'edit', kind: 'edit', title: 'private filename' } });
     const stream = await R('/api/remote/companion/events', { headers: { authorization }, signal: controller.signal });
     assert.equal(stream.status, 200);
     const reader = stream.body.getReader();
@@ -99,12 +101,17 @@ test('Android link requires browser approval, scopes stream data, and follows br
       return data;
     };
     const initial = await readUntil('event: ready');
-    assert.doesNotMatch(initial, /private snapshot text|event: (activity|config|context)/);
-    assert.ok(initial.includes(JSON.stringify({ session, harness: 'cline', state: 'working' })));
-    await M('/event', { session, harness: 'cline', state: 'waiting', label: 'private project', text: 'private live text' });
+    assert.doesNotMatch(initial, /private-parent|private snapshot text|private filename|event: (activity|config|context)/);
+    assert.ok(initial.includes(JSON.stringify({ session, harness: 'cline', state: 'working', label: 'dotpals', detail: 'edit' })));
+    await M('/event', { session, activity: { id: 'test', kind: 'run', status: 'running', title: 'private test title',
+      body: { command: 'npm test', output: 'private output' } } });
+    const detail = await readUntil('"detail":"test_running"');
+    assert.ok(detail.includes(JSON.stringify({ session, harness: 'cline', state: 'working', label: 'dotpals', detail: 'test_running' })));
+    assert.doesNotMatch(detail, /private test title|private output|npm test|event: activity/);
+    await M('/event', { session, harness: 'cline', state: 'waiting', label: '/private-parent/other-project/', text: 'private live text' });
     const update = await readUntil('"state":"waiting"');
-    assert.ok(update.includes(JSON.stringify({ session, harness: 'cline', state: 'waiting' })));
-    assert.doesNotMatch(update, /private project|private live text/);
+    assert.ok(update.includes(JSON.stringify({ session, harness: 'cline', state: 'waiting', label: 'other-project', detail: 'test_running' })));
+    assert.doesNotMatch(update, /private-parent|private live text/);
     const id = credential.split('.')[0].replace('companion:', '');
     const devices = (await (await M('/api/remote')).json()).devices;
     assert.ok(devices.find((d) => d.id === id)?.companionOf);
