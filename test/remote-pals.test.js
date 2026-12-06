@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agentChips, apply, characterFor, keepEntries, needs, ordered, shownState, stateLine, storyOf, summary, talkGate } from '../bridge/remote/pals-core.js';
+import { agentChips, apply, characterFor, needs, ordered, shownState, stateLine, storyOf, storyTarget, summary, talkGate } from '../bridge/remote/pals-core.js';
 
 const NOW = 1_000_000_000;
 const ev = (session, state, o = {}) => ({ session, harness: 'claude', label: 'app', state, at: NOW, ...o });
@@ -85,25 +85,36 @@ test('Blu plans work for an agent, and answers the rest itself', () => {
   assert.equal(needs('buddy'), 'screen');
 });
 
-test('the story is the plain sentence for the session’s newest request, from its own steps only', () => {
-  const entries = new Map();
-  keepEntries(entries, { id: '1', session: 'a', at: 1, kind: 'prompt' });
-  keepEntries(entries, { id: '2', session: 'b', at: 2, kind: 'prompt' });
-  const seen = [];
-  const deps = { buildTurns: (list) => { seen.push(list.map((e) => e.id)); return [{ n: 1 }, { n: 2 }]; }, simple: (t) => ({ text: `turn ${t.n}`, status: 'ok', warnings: [] }) };
-  assert.equal(storyOf(entries, 'a', deps).text, 'turn 2');
-  assert.deepEqual(seen, [['1']], 'another session’s steps are not in it');
-  assert.equal(storyOf(entries, 'nobody', deps), null);
+const step = (at, kind, extra = {}) => ({ id: `e${at}`, session: 'a', at, kind, ...extra });
+
+test('the recap keeps the notch’s three newest requests and their own test evidence', () => {
+  const entries = [
+    ...[1, 2, 3, 4].flatMap((n) => [step(n * 10, 'prompt'), step(n * 10 + 1, 'edit', { files: [{ path: `src/file-${n}.js`, change: 'edit' }] })]),
+    step(42, 'run', { status: 'ok', body: { command: 'npm test' } }),
+    step(43, 'run', { session: 'b', status: 'failed', body: { command: 'npm test' } }),
+    step(44, 'done'),
+  ].reverse();
+  const recap = storyOf(entries, { id: 'a', state: 'done' });
+  assert.deepEqual(recap.recent.map((t) => t.id), ['e40', 'e30', 'e20']);
+  assert.match(recap.recent[0].text, /file-4\.js.*tests passed/i);
+  assert.match(recap.tests.text, /Tests passed/);
+  assert.equal(recap.recent[1].status, 'stopped');
+  assert.equal(recap.current, 'Done');
+  assert.equal(storyOf(entries, { id: 'missing' }), null);
 });
 
-test('a phone keeps only the newest steps of a session', () => {
-  const m = new Map();
-  for (let i = 0; i < 10; i++) keepEntries(m, { id: `e${i}`, session: 'a', at: i }, 4);
-  keepEntries(m, { id: 'other', session: 'b', at: 0 }, 4);
-  assert.deepEqual([...m.keys()].sort(), ['e6', 'e7', 'e8', 'e9', 'other']);
-  keepEntries(m, null);
-  keepEntries(m, {});
-  assert.equal(m.size, 5);
+test('the current waiting state and test caveat stay visible alongside the live recap', () => {
+  const recap = storyOf([step(10, 'prompt'), step(11, 'edit', { files: [{ path: 'src/a.js', change: 'edit' }] })], { id: 'a', state: 'waiting' });
+  assert.equal(recap.current, 'Needs you');
+  assert.equal(recap.recent[0].status, 'running');
+  assert.match(recap.tests.text, /No tests run by the agent/);
+  assert.equal(storyOf([], { id: 'a', state: 'thinking' }).current, 'Thinking…');
+  assert.equal(storyOf([step(10, 'prompt')], { id: 'a' }).current, '');
+});
+
+test('story links decode exactly one session and reject malformed destinations', () => {
+  assert.equal(storyTarget('#story/goose%3Amac%2Fone'), 'goose:mac/one');
+  for (const hash of ['', '#sessions/goose', '#story/', '#story/%', '#story/a/b']) assert.equal(storyTarget(hash), null);
 });
 
 test('the dashboard tells a look-only phone what to do instead of "Couldn’t ask. Is the bridge running?"', async () => {

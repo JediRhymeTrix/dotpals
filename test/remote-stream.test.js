@@ -50,7 +50,7 @@ function browser(visibility = 'visible') {
     window, document, console: { error: (e) => errors.push(e) },
     addEventListener: window.addEventListener, removeEventListener: window.removeEventListener,
     dispatchEvent: window.dispatchEvent, CustomEvent: class { constructor(type, init = {}) { this.type = type; this.detail = init.detail; } },
-    setTimeout, clearTimeout, setInterval: () => ++next,
+    setTimeout, clearTimeout, setInterval: () => ++next, requestAnimationFrame: (fn) => setTimeout(fn, 16),
   });
   vm.runInContext(source('stream'), context);
   return {
@@ -197,7 +197,7 @@ function ui(b, replies = []) {
   Object.assign(b.context, core, { CAST,
     DotPal: { characters: ['blu'] }, harnessName: (s) => s, location: { hash: '' },
     matchMedia: () => ({ matches: false }),
-    buildTurns: (list) => [{ text: list.at(-1).text }], simple: (turn) => ({ text: turn.text, warnings: [] }),
+    shortTime: () => '12:00',
     route: (text) => text === 'code' ? 'plan' : 'buddy',
     fetch: async (path, options) => {
       calls.push({ path, options });
@@ -214,18 +214,24 @@ test('late pals/Talk hydrate synchronously, reset repaints both, and Talk stays 
   const b = browser(); b.connect();
   const es = b.natives[0];
   es.emit('message', { session: 'a', harness: 'codex', state: 'working', at: Date.now() });
-  es.emit('activity', { id: 'e1', session: 'a', at: 1, text: 'Early story' });
+  es.emit('activity', { id: 'e1', session: 'a', at: 1, kind: 'edit', files: [{ path: 'early.js', change: 'edit' }] });
   const dom = ui(b); dom.load('pals'); dom.load('talk');
   assert.equal(b.window.dotpalsPals.sessions().length, 1, 'hydrated before any timer or promise');
   b.document.getElementById('rc-talk-btn').onclick();
-  assert.equal(dom.find('rc-story-text').textContent, 'Early story');
+  assert.equal(dom.find('rc-story-text').textContent, 'Working…');
+  assert.match(dom.find('rc-turn').children[1].textContent, /early\.js/);
+  es.emit('message', { session: 'a', harness: 'codex', state: 'waiting', text: 'Needs review' });
+  b.tick(16);
+  assert.equal(dom.find('rc-story-text').textContent, 'Needs review');
   es.emit('reset', {});
   assert.equal(b.window.dotpalsPals.sessions().length, 0);
   assert.equal(dom.find('rc-story-text').textContent, 'No agents are running right now.');
   assert.equal(b.document.getElementById('rc-tray').hidden, false);
   assert.equal(dom.find('rc-pals').children.length, 0);
   es.emit('message', { session: 'a', harness: 'codex', state: 'working' });
-  assert.notEqual(dom.find('rc-story-text').textContent, 'Early story', 'reset discarded old activity');
+  b.tick(16);
+  assert.equal(dom.find('rc-story-text').textContent, 'Working…');
+  assert.equal(dom.find('rc-turn'), undefined, 'reset discarded old activity');
   await flush();
 });
 
