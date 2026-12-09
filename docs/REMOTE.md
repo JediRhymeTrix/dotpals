@@ -44,6 +44,27 @@ The remote client is the same on all three (CI builds and tests it on each, on N
 
 Installing the CA on the phone is the same everywhere: send `~/.dotpals/remote-cert/ca.pem` to it (AirDrop, a USB cable, a download from your own computer) and trust it. On Android: Settings → Security → Encryption & credentials → Install a certificate → CA certificate. On iPhone: open the file, install the profile, then Settings → General → About → Certificate Trust Settings. It can only vouch for private addresses and `.local` names.
 
+### Restore Goose hooks on Windows
+
+If Goose stops sending dotpals activity after an update, close Goose and open it again with Git for Windows' `bin` directory on `PATH`. A Goose update can remove a shell shim from its install directory. If Goose still cannot find `sh.exe`, restore the shim from a dotpals checkout:
+
+```powershell
+node .\scripts\repair-goose-shim.mjs
+```
+
+The script copies the saved shim from `$HOME\.dotpals\integrations\goose-sh-shim\sh.exe` to Goose's per-user install. It leaves an existing `sh.exe` untouched. It does not change hook registration, MCP settings, or device pairings.
+
+If you have no saved shim, build one with Rust. The shim passes Goose's arguments and standard streams to Git for Windows' shell and returns its exit code.
+
+```powershell
+$shim = Join-Path $HOME '.dotpals\integrations\goose-sh-shim\sh.exe'
+New-Item -ItemType Directory -Force (Split-Path $shim) | Out-Null
+rustc --edition=2021 -O .\scripts\goose-shim.rs -o $shim
+node .\scripts\repair-goose-shim.mjs
+```
+
+Run a Goose request and check for its activity in the dotpals dashboard. If another Goose update removes the shim, rerun the repair command. The saved copy is outside Goose's install directory.
+
 ## Agent pals, the agent picker, and Talk
 
 - **Pals.** A tray at the top of every page shows one animated pal per live agent (the same pals as the notch), with the step it's on. Whoever needs you comes first and has a yellow outline; tap a pal to open its session. A quiet one dozes off after three minutes and leaves the tray after ten. They follow the live stream, so nothing is polled and nothing runs while the app is in the background.
